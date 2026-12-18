@@ -11,6 +11,9 @@ _start:
   b.w hook_keys       @ +20
   b.w hook_runflush   @ +24
   b.w hook_angle      @ +28
+  b.w hook_loop       @ +32
+  b.w hook_sector     @ +36
+  b.w hook_idleflush  @ +40
   .thumb_func
 sleep_ms_r1:
   push {r0, r2, r3, lr}

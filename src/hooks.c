@@ -23,12 +23,41 @@ typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32;
 #define STORE     0x08018400u                    /* unused flash page: one byte, sleep choice */
 #define NCHOICE   5
 
+/* ---- motion recorder ----
+   Logs to 17 flash pages that the stock firmware does not use; the pages are served as the file MOTION.BIN
+   on the tool's own USB disk (see hook_sector). 16-byte header, then 4-byte records every 20 ms:
+     gx, gy, gz : signed code c, rate = c * |c| / 16 deg/s (mean of all gyro readings in the 20 ms)
+     flags      : bit7 run button down, bit6 motor driven, bits 0-5 motor current / 64
+   A record whose first byte is 0x80 means "the previous record repeated <second byte> more times". */
+#define SETTINGS  ((volatile u8 *)0x20000000u)   /* +0x20 start threshold (degrees), +0x23 torque gear */
+#define LOG       0x0801B800u
+#define LOG_PAGES 17
+#define LOG_SIZE  (LOG_PAGES * 0x400u)
+#define LOG_SECT  (LOG_SIZE / 512)
+#define IWDG_KR   (*(volatile u32 *)0x40003000u)
+struct rec { u8 on, n, rep, pad; u16 pos, pad2; int sum[3]; u32 t; u8 prev[4]; };
+#define REC       ((volatile struct rec *)0x20003160u)   /* lowest 28 bytes of the 4 KB stack area; cleared in boot_delay */
+
+static u32 rec_on(void) { return REC->on == 1; }
+
+static void rec_put(const u8 *b) {                 /* one 4-byte record */
+  u32 a = LOG + REC->pos;
+  flash_unlock();
+  flash_prog16(a, b[0] | (b[1] << 8));
+  flash_prog16(a + 2, b[2] | (b[3] << 8));
+  flash_lock();
+  REC->pos += 4;
+}
+static void rec_flush(void) {
+  if (REC->rep) { u8 b[4] = { 0x80, REC->rep, 0, 0 }; REC->rep = 0; rec_put(b); }
+}
+
 /* Flash byte 0: sleep choice. Byte 1: 1 = run button toggles (else hold). Byte 2: 1 = stock motion (else smooth). */
 static u32 choice(void) {
   u32 v = *(volatile u8 *)STORE;
   return v >= NCHOICE ? NCHOICE - 1 : v;           /* blank flash -> 5 min */
 }
-static u32 opt_toggle(void) { return *(volatile u8 *)(STORE + 1) == 1; }
+static u32 opt_toggle(void) { return *(volatile u8 *)(STORE + 1) == 1 && !rec_on(); }   /* recording: always hold-to-run */
 static u32 opt_stock(void)  { return *(volatile u8 *)(STORE + 2) == 1; }
 
 static void save(u32 sleep, u32 toggle, u32 stock) {
@@ -54,6 +83,7 @@ static u32 usb_present(void) {
 }
 
 void boot_delay(void) {                            /* USB re-plug pause only when charging */
+  REC->on = 0;
   if (!(GPIOA_IDR & 0x8000)) delay_ms(100);
 }
 
@@ -175,14 +205,102 @@ void hook_angle(volatile u8 *run) {
   *(volatile u32 *)(run + 0x68) = angle;
 }
 
+/* ---- motion recorder: sampling (every main-loop pass) and the USB disk file ---- */
+#define main_pass     FN(void, 0x0800aeb6u, void)
+#define sector_fill   FN(void, 0x0800cb20u, u8 *, u32)
+#define copy          FN(void, 0x0800d600u, void *, const void *, u32)
+
+static void rec_start(void) {
+  flash_unlock();
+  for (u32 i = 0; i < LOG_PAGES; i++) { IWDG_KR = 0xAAAA; flash_erase(LOG + i * 0x400); }
+  u32 sc = *(volatile u32 *)(DRV + 0xc), bias = GYRO_BIAS;
+  u16 h[8] = { 0x5345, 0x314C,                     /* "ESL1" */
+               sc, sc >> 16, bias, bias >> 16,
+               DRV[0x11] | (SETTINGS[0x20] << 8),  /* twist axis, start threshold in degrees */
+               *(volatile u8 *)STORE | (*(volatile u8 *)(STORE + 2) << 8) };
+  for (u32 i = 0; i < 8; i++) flash_prog16(LOG + i * 2, h[i]);
+  flash_lock();
+  (*(void (**)(void))DRV)();                       /* wake the gyro, as the run state does */
+  REC->n = 0; REC->rep = 0; REC->pos = 16; REC->t = MS; REC->prev[0] = 0x80;
+  REC->sum[0] = REC->sum[1] = REC->sum[2] = 0;
+  REC->on = 1;
+}
+
+static void rec_sample(void) {
+  if (usb_present()) { rec_flush(); REC->on = 0; return; }   /* plugged in: the computer may write to the disk, which also uses the flash */
+  u32 raw[6];
+  for (int i = 0; i < 6; i++) raw[i] = 0;
+  (*(void (**)(u32 *))(DRV + 8))(raw);
+  u32 sc = *(volatile u32 *)(DRV + 0xc);
+  for (int i = 0; i < 3; i++) REC->sum[i] += milli(fmul(raw[i], sc)) * 2 / 125;   /* 1/16 deg/s */
+  u32 n = ++REC->n, now = MS;
+  if (now - REC->t < 20 && n < 200) return;
+  REC->t = now; REC->n = 0;
+  u8 b[4]; u32 same = REC->rep < 255;
+  for (int i = 0; i < 3; i++) {
+    int v = REC->sum[i] / (int)n, m = iabs(v), c = 0;
+    REC->sum[i] = 0;
+    while (c < 127 && c * c + c < m) c++;          /* nearest square root */
+    if (v < 0) c = -c;
+    b[i] = (u8)c;
+    if (REC->prev[i] != (u8)c) same = 0;
+  }
+  u32 cur = *(volatile u16 *)(RUNST + 0x2c) >> 6;
+  b[3] = ((GPIOD_IDR & 1) << 7) | (STATE == 2 && RUNST[1] ? 0x40 : 0) | (cur > 63 ? 63 : cur);
+  if (REC->prev[0] == 0x80 || b[3] != REC->prev[3]) same = 0;
+  if (same) { REC->rep++; return; }
+  rec_flush();
+  rec_put(b);
+  for (int i = 0; i < 4; i++) REC->prev[i] = b[i];
+  if (REC->pos + 8 > LOG_SIZE) REC->on = 0;        /* full */
+}
+
+void hook_loop(void) {
+  if (rec_on()) rec_sample();
+  main_pass();
+}
+
+/* The tool's USB disk: 80 sectors, FAT12, one sector per cluster, data from sector 64 (cluster 2).
+   The log is added as clusters 18.. = sectors 80.., in a file that is always there. */
+#define LOG_CLUS 18
+void hook_sector(u8 *buf, u32 off) {
+  if (off >= 0xA000 && off < 0xA000 + LOG_SIZE) { copy(buf, (const void *)(LOG + off - 0xA000), 512); return; }
+  sector_fill(buf, off);
+  if (off == 0) {
+    buf[19] = 80 + LOG_SECT;                       /* total sectors */
+  } else if (off == 0x1000 || off == 0x2800) {     /* both FAT copies: chain the log clusters */
+    for (u32 c = LOG_CLUS; c < LOG_CLUS + LOG_SECT; c++) {
+      u32 v = c == LOG_CLUS + LOG_SECT - 1 ? 0xFFF : c + 1, o = c * 3 / 2;
+      if (c & 1) { buf[o] = (buf[o] & 0x0F) | (v << 4); buf[o + 1] = v >> 4; }
+      else       { buf[o] = v; buf[o + 1] = (buf[o + 1] & 0xF0) | (v >> 8); }
+    }
+  } else if (off == 0x4000) {                      /* root directory: MOTION.BIN, reusing its entry if the computer wrote one back */
+    static const u8 ent[32] = { 'M','O','T','I','O','N',' ',' ','B','I','N', 0x21, 0,0,0,0, 0x92,0x5D,0x92,0x5D, 0,0, 0,0,0x92,0x5D,
+                                LOG_CLUS, 0, LOG_SIZE & 0xFF, (LOG_SIZE >> 8) & 0xFF, 0, 0 };
+    u8 *e = 0;
+    for (u32 i = 0; i < 16; i++) {
+      u8 *p = buf + i * 32; u32 k = 0;
+      while (k < 11 && p[k] == ent[k]) k++;
+      if (k == 11) { e = p; break; }
+      if (!e && (p[0] == 0 || p[0] == 0xE5)) e = p;
+    }
+    if (e) copy(e, ent, 32);
+  }
+}
+
 #define ITEM_SLEEP  12
 #define ITEM_BUTTON 13
 #define ITEM_MOTION 14
+#define ITEM_RECORD 15
 
 void hook_change(void) {
   u32 it = MENU[4];
   if (it < ITEM_SLEEP) { menu_change(); return; }
-  u32 sl = choice(), tg = opt_toggle(), sk = opt_stock();
+  if (it == ITEM_RECORD) {
+    if (rec_on()) { rec_flush(); REC->on = 0; } else rec_start();
+    return;
+  }
+  u32 sl = choice(), tg = *(volatile u8 *)(STORE + 1) == 1, sk = opt_stock();
   if (it == ITEM_SLEEP) { if (++sl >= NCHOICE) sl = 0; }
   else if (it == ITEM_BUTTON) tg ^= 1;
   else sk ^= 1;
@@ -194,14 +312,17 @@ static void put(char *d, const char *s) { while ((*d++ = *s++)) {} }
 void hook_draw(void) {
   u32 it = MENU[4];
   if (it < ITEM_SLEEP) { menu_draw(); return; }
-  char lab[16], val[16];
+  char lab[24], val[24];
   if (it == ITEM_SLEEP) {
     u32 c = choice();
     put(lab, "Sleep after");
     put(val, c == 0 ? "30 sec" : c == 1 ? "1 min" : c == 2 ? "2 min" : c == 3 ? "3 min" : "5 min");
   } else if (it == ITEM_BUTTON) {
     put(lab, "Run button");
-    put(val, opt_toggle() ? "Click on/off" : "Hold");
+    put(val, *(volatile u8 *)(STORE + 1) == 1 ? "Click on/off" : "Hold");
+  } else if (it == ITEM_RECORD) {
+    put(lab, "Record motion");
+    put(val, rec_on() ? "Recording" : *(volatile u16 *)(LOG + 16) != 0xFFFF ? "Saved. Click: new" : "Click to start");
   } else {
     put(lab, "Motion");
     put(val, opt_stock() ? "Stock" : "Smooth");
@@ -217,7 +338,6 @@ void hook_draw(void) {
 /* Run screen: torque bar at the free end of the display (left of the moving screw).
    Height = motor current relative to the selected torque gear's limit; the tick is the peak of this run.
    The run screen uses rotation 3: (x, y) here = (row from the top, column from the right) as the user sees it. */
-#define SETTINGS  ((volatile u8 *)0x20000000u)   /* +0x23 torque gear */
 #define LIMITS    ((const u16 *)0x080166f0u)     /* current limit per torque gear */
 #define BAR_Y     115
 #define BAR_W     12
@@ -227,6 +347,13 @@ static u32 bar_px(u32 cur, u32 lim) {
   u32 h = cur * BAR_H / lim;
   return h > BAR_H ? BAR_H : h;
 }
+
+/* While recording: a line along the bottom edge that grows as the memory fills, on the idle and run screens. */
+static void rec_line(void) {
+  if (rec_on()) fill_rect(31, 0, 1, 2 + REC->pos * 126 / LOG_SIZE);
+}
+
+void hook_idleflush(void) { rec_line(); fb_flush(); }
 
 void hook_runflush(void) {
   u32 gear = SETTINGS[0x23];
@@ -239,5 +366,6 @@ void hook_runflush(void) {
   fill_rect(31, BAR_Y, 1, BAR_W);
   if (h)  fill_rect(30 - h, BAR_Y + 2, h, BAR_W - 4);
   if (hp > h) fill_rect(30 - hp, BAR_Y + 2, 1, BAR_W - 4);
+  rec_line();
   fb_flush();
 }

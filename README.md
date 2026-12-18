@@ -34,8 +34,28 @@ In `Click on/off` mode the tool also tries to tell "twisting a screw" from "bein
 
 This uses the gyro only. The tool has no way to sense a screw before the motor turns.
 
-The three new pages come after the version page in the settings menu (long-press SET to open it,
+The new pages come after the version page in the settings menu (long-press SET to open it,
 SET to go to the next page, run button to change the value).
+
+**Known problem:** with **Motion** set to `Smooth` the tool can start turning when it is put down on a
+table. Use `Stock` until this is fixed. The recorder below exists to fix it with real data.
+
+### Recording your wrist movement
+
+A fourth new page, **Record motion**, stores what the gyro, the run button and the motor do, so the
+motion handling can be tuned on real use instead of guesses.
+
+1. Open the menu, go to **Record motion** and click the run button. It shows `Recording`.
+2. Leave the menu and use the tool for up to about 85 seconds. While it records, the run button is always
+   hold-to-run, and a thin line along the bottom edge of the screen grows as the memory fills.
+   The line disappears when the memory is full.
+3. Plug the tool into a computer **without** holding SET. Its normal disk appears, now with a file
+   `MOTION.BIN` next to the settings file. Copy it off.
+4. `python3 tools/decode_motion.py MOTION.BIN` writes a CSV: time, the three gyro axes in °/s, button,
+   motor, motor current.
+
+Starting a new recording erases the previous one. The recording ends by itself when the memory is full,
+when the tool goes to sleep, or when USB is plugged in.
 
 **Not changed:** top speed. The 470 rpm setting already drives the motor at 100 % PWM.
 
@@ -55,7 +75,11 @@ You need Python 3 and a USB data cable. No compiler is needed; the added code is
 
    This writes `ES15SFW.HEX`. The script refuses any input that is not exactly the V1.71 file.
    The result should have this SHA-256:
-   `d7b46bf2fb36e144058546d999efa8fb9466e31cc53346503a639ac90b7bad3e`
+   `0ba6ad446f8ee7424beb28838f78b7ad8eca0f15aa167cdf24b252e19bb70c59`
+
+   A ready-made file of the first build is attached to the
+   [v0.1.0 release](https://github.com/casimir-engineering/es15s-firmware-patch/releases/tag/v0.1.0);
+   it does not have the motion recorder described below.
 3. With the screwdriver **off**, hold SET and plug it into the computer. A disk named `ES15S_DFU`
    appears.
 4. Copy `ES15SFW.HEX` onto that disk. On macOS, use the terminal so no extra files are written:
@@ -87,10 +111,12 @@ original motion handling back without a computer, set **Motion** to `Stock` and 
 
 ## How it works
 
-`patch.py` appends about 2 kB of new code after the stock image and redirects eight places in the
+`patch.py` appends about 2 kB of new code after the stock image and redirects eleven places in the
 stock code to it: three where the idle timer is loaded, the start-up pause, the button scan, the menu's
-change and draw calls, the run screen's draw, and the wrist-angle routine. The menu's page count goes
-from 12 to 15. The three new settings are stored in one otherwise unused flash page at `0x08018400`.
+change and draw calls, the idle and run screens' draw, the wrist-angle routine, the main loop and the
+USB disk's sector read (the last two for the recorder). The menu's page count goes from 12 to 16. The
+three new settings are stored in one otherwise unused flash page at `0x08018400`; a recording uses
+17 unused pages from `0x0801B800` and is shown on the tool's USB disk as `MOTION.BIN`.
 
 - `src/hooks.c` — all the added code, with the addresses of the stock functions and variables it uses.
 - `src/start.s` — the jump table at the start of the appended block.
@@ -119,6 +145,7 @@ firmware's real main loop and timer interrupt.
 pip install unicorn intelhex
 python3 patch.py            # also writes the raw images the tests load
 python3 test/t_all.py       # 42 scenarios: hold and click modes, slow twists, carrying, sleep timer, menu, update mode
+python3 test/t_rec.py       # records a scripted movement, mounts the tool's disk image, decodes MOTION.BIN (macOS)
 python3 test/t_run.py       # draws the idle and run screens, with the torque bar, as text
 ```
 

@@ -30,18 +30,21 @@ cave=open(HERE+'/src/cave.bin','rb').read()
 cave+=b'\x00'*(-len(cave)%4)
 assert CAVE+len(cave)<=0x08018000
 wr(CAVE,cave)
-BOOT_DELAY,SLEEP_R0,SLEEP_R1,HOOK_CHANGE,HOOK_DRAW,HOOK_KEYS,HOOK_RUNFLUSH,HOOK_ANGLE=(CAVE+4*i for i in range(8))
+BOOT_DELAY,SLEEP_R0,SLEEP_R1,HOOK_CHANGE,HOOK_DRAW,HOOK_KEYS,HOOK_RUNFLUSH,HOOK_ANGLE,HOOK_LOOP,HOOK_SECTOR,HOOK_IDLEFLUSH=(CAVE+4*i for i in range(11))
 NOP=bytes.fromhex('00bf')
 wr(0x08014202,bl(0x08014202,BOOT_DELAY)+NOP,'6420f7f780ff')   # movs r0,#100; bl delay_ms
 wr(0x08009ac4,bl(0x08009ac4,SLEEP_R0),'42f21070')             # idle state entry: movw r0,#10000
 wr(0x08009ae2,bl(0x08009ae2,SLEEP_R1),'42f21071')             # idle state activity: movw r1,#10000
 wr(0x0800ae46,bl(0x0800ae46,SLEEP_R0),'42f21070')             # timers init: movw r0,#10000
-wr(0x0800a4f6,bytes.fromhex('0f20'),'0c20')                   # menu item count 12 -> 15
+wr(0x0800a4f6,bytes.fromhex('1020'),'0c20')                   # menu item count 12 -> 16
 wr(0x08009e4c,bl(0x08009e4c,HOOK_CHANGE),'00f0fffc')          # menu: run-button click (bl 0x800a84e)
 wr(0x08009e88,bl(0x08009e88,HOOK_DRAW),'00f0ddfd')            # menu: draw (bl 0x800aa46)
 wr(0x08013cbe,bl(0x08013cbe,HOOK_KEYS),'f7f72ef8')             # tick: button scan (bl 0x800ad1e)
 wr(0x0800a5e0,bl(0x0800a5e0,HOOK_RUNFLUSH),'01f097fc')         # run screen: flush (bl 0x800bf12)
 wr(0x08009292,bl(0x08009292,HOOK_ANGLE),'fff782ff')            # motion control: wrist angle (bl 0x800919a)
+wr(0x08014194,bl(0x08014194,HOOK_LOOP),None)                   # main loop pass (bl 0x800aeb6): motion recorder
+wr(0x0800ccbe,bl(0x0800ccbe,HOOK_SECTOR),None)                 # USB disk: fill one sector (bl 0x800cb20)
+wr(0x0800a7a6,bl(0x0800a7a6,HOOK_IDLEFLUSH),None)              # idle screen: flush (bl 0x800bf12)
 END=CAVE+len(cave)
 ih.tobinfile(HERE+'/patched.bin',start=BASE,size=END-BASE)
 # write the hex in the stock file's exact layout (CRLF, record order), patching records in place

@@ -1,3 +1,4 @@
+import struct
 """Boots the patched firmware in the emulator through its real init, then drives the real main loop."""
 import sys; sys.path.insert(0,__file__.rsplit('/',1)[0])
 from emu import *
@@ -45,12 +46,18 @@ class Dev(Emu):
         if run is not None: v=(v&~1)|(1 if run else 0)
         if setb is not None: v=(v&~2)|(0 if setb else 2)
         s.w32(0x40011408,v)
+    @property
+    def loop_pass(s):
+        """First call of the main loop, as the image has it (the patch redirects it)."""
+        h,l=struct.unpack('<HH',s.mu.mem_read(0x08014194,4)); S=(h>>10)&1; i1=1-(((l>>13)&1)^S); i2=1-(((l>>11)&1)^S)
+        off=(S<<24)|(i1<<23)|(i2<<22)|((h&0x3ff)<<12)|((l&0x7ff)<<1)
+        return 0x08014198+(off-(1<<25) if S else off)
     def ms(s,n,steps=4):
         """Advance n milliseconds: 10 ms tick interrupt + a few main-loop passes per tick."""
         for _ in range(n//10):
             s.call(0x08013cae)
             for _ in range(steps):
-                s.call(0x0800aeb6); s.call(0x0800a1bc)
+                s.call(s.loop_pass); s.call(0x0800a1bc)
     def f32(s,a): return struct.unpack('<f',s.mu.mem_read(a,4))[0]
     def status(s):
         return 'state=%d runflag=%d motor=%d phase=%d angle=%+.1f'%(s.r8(0x2000020c),s.r8(0x20003150),s.r8(RUN+1),s.r32(RUN+0x24),s.f32(RUN+0x68))
