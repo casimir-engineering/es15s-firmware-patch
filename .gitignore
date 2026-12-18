@@ -1,0 +1,14 @@
+# Miniware's firmware and anything derived from it is not redistributed here
+stock/
+ES15SFW.HEX
+app.bin
+patched.bin
+decomp.c
+ghidra/
+ghidra.log
+*.pkl
+# build intermediates
+src/all.o
+src/all.s
+src/hooks.s
+__pycache__/
