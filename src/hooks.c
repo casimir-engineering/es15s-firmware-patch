@@ -40,6 +40,10 @@ struct rec { u8 on, n, rep, pad; u16 pos, pad2; int sum[3]; u32 t; u8 prev[4]; }
 
 static u32 rec_on(void) { return REC->on == 1; }
 
+/* Click on/off mode: state of the "is this a twist on a screw?" gate (see hook_angle). Cleared in boot_delay. */
+struct gate { int lo, hi; u16 quiet, offq, still; u8 open, parked; };
+#define GATE      ((volatile struct gate *)0x20003180u)
+
 static void rec_put(const u8 *b) {                 /* one 4-byte record */
   u32 a = LOG + REC->pos;
   flash_unlock();
@@ -84,6 +88,7 @@ static u32 usb_present(void) {
 
 void boot_delay(void) {                            /* USB re-plug pause only when charging */
   REC->on = 0;
+  GATE->open = 0; GATE->parked = 0; GATE->quiet = 0; GATE->offq = 0; GATE->still = 0; GATE->lo = 0; GATE->hi = 0;
   if (!(GPIOA_IDR & 0x8000)) delay_ms(100);
 }
 
@@ -111,7 +116,7 @@ void hook_keys(void) {
   u32 btn = pins & 1, st = STATE;
   if (opt_toggle() && (st == 1 || st == 2)) {
     u32 now = (MS >> 10) & 0xff;
-    if (btn && !(f & F_BTN)) { f ^= F_LATCH; f &= ~F_WAIT_MOVE; STAMP = now; }
+    if (btn && !(f & F_BTN)) { f ^= F_LATCH; f &= ~F_WAIT_MOVE; STAMP = now; GATE->open = 0; GATE->parked = 0; GATE->quiet = 0; GATE->offq = 0; GATE->still = 0; }
     if (f & F_LATCH) {
       if (RUNST[1]) STAMP = now;
       else if (((now - STAMP) & 0xff) >= TOGGLE_IDLE_S) f &= ~F_LATCH;
@@ -145,8 +150,15 @@ void hook_keys(void) {
 #define F_1000  0x447a0000u
 #define F_0_001 0x3a83126fu
 #define F_80    0x42a00000u
-#define RATE_DEADBAND 6000      /* mdeg/s: slower roll than this is ignored (stock ignores roughly 50-170 deg/s) */
-#define MOVE_RATE     45000     /* mdeg/s on the other two axes: the tool is being carried, not twisted on a screw */
+#define RATE_DEADBAND 6000      /* mdeg/s: slower roll than this is ignored (stock ignores about 17 deg/s) */
+#define CARRY       25000   /* mdeg/s on the other two axes: being carried */
+#define QUIET_OFF   12000
+#define QUIET_ROLL  40000
+#define DWELL       120     /* ms */
+#define OFF_DWELL   600
+#define PARK        1000
+#define STILL_OFF   1000
+#define STILL_RANGE 2000
 #define RECENTRE      20        /* deg/s: how fast a small leftover angle fades while the motor is stopped (toggle mode) */
 
 static int iabs(int v) { return v < 0 ? -v : v; }
@@ -174,9 +186,11 @@ void hook_angle(volatile u8 *run) {
   int acc = *(volatile int *)(run + 0x6c);
   int sum = (acc >> 8) + milli(r) * 2 / 125;
   u32 n = (acc & 0xff) + 1;
-  u32 delta = 0;
+  u32 delta = 0, timed = 0;
+  int mean = 0;
   if (dt || n >= 255) {
     int rate = sum / (int)n * 125 / 2;             /* mean, mdeg/s */
+    mean = rate; timed = dt != 0;
     if (iabs(rate) >= RATE_DEADBAND) delta = fmul(i2f(rate / 1000 * (int)dt + rate % 1000 * (int)dt / 1000), F_0_001);
     acc = 0;
   } else {
@@ -185,15 +199,35 @@ void hook_angle(volatile u8 *run) {
   *(volatile int *)(run + 0x6c) = acc;
   u32 angle = *(volatile u32 *)(run + 0x68);
   if (toggle && !run[1]) {
+    /* Motor idle in Click on/off mode. The angle is held at zero until the gate is open, so only a twist
+       that starts from a tool held steady (on a screw) can start the motor. Tuned on a recording of real use:
+       - closes when the other two axes move faster than CARRY (the tool is being carried or put down);
+       - opens after DWELL ms with all axes quiet, or OFF_DWELL ms with the other two axes quiet;
+       - after PARK ms of complete stillness the tool counts as put down, and stays closed until it is
+         carried again (a tool rolling on a table turns only about its own axis, exactly like a twist). */
     u32 sc = *(volatile u32 *)(DRV + 0xc);
     int o1 = iabs(milli(fmul(raw[ax == 0 ? 1 : 0], sc))), o2 = iabs(milli(fmul(raw[ax == 2 ? 1 : 2], sc)));
+    int off = o1 > o2 ? o1 : o2;
+    volatile struct gate *g = GATE;
     u8 f = FLAGS;
-    if (o1 > MOVE_RATE || o2 > MOVE_RATE) {        /* being carried: start again from zero */
-      angle = 0; delta = 0;
+    if (timed) {
+      if (mean < g->lo) g->lo = mean;
+      if (mean > g->hi) g->hi = mean;
+      if (off < STILL_OFF && g->hi - g->lo <= STILL_RANGE) { if (g->still < 60000) g->still += dt; }
+      else { g->still = 0; g->lo = g->hi = mean; }
+      if (g->still >= PARK) { g->parked = 1; g->open = 0; }
+    }
+    if (off > CARRY) {
+      g->open = 0; g->parked = 0; g->quiet = 0; g->offq = 0;
       if (f & F_WAIT_MOVE) FLAGS = f & ~F_WAIT_MOVE;   /* single-bit clear; the tick only sets this bit while stopped */
-    } else if (f & F_WAIT_MOVE) {
+    } else if (timed && !g->open && !g->parked) {
+      g->offq  = off < QUIET_OFF ? g->offq + dt : 0;
+      g->quiet = off < QUIET_OFF && iabs(mean) < QUIET_ROLL ? g->quiet + dt : 0;
+      if (g->quiet >= DWELL || g->offq >= OFF_DWELL) g->open = 1;
+    }
+    if (!g->open || (FLAGS & F_WAIT_MOVE)) {
       angle = 0; delta = 0;
-    } else if (!delta && dt) {                     /* at rest: let a small leftover angle fade */
+    } else if (!delta && timed) {                  /* at rest: let a small leftover angle fade */
       int a = milli(angle), step = RECENTRE * (int)dt;
       a = a > step ? a - step : a < -step ? a + step : 0;
       angle = fmul(i2f(a), F_0_001);

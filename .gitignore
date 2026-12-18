@@ -12,3 +12,4 @@ src/all.o
 src/all.s
 src/hooks.s
 __pycache__/
+data/

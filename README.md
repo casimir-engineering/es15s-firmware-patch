@@ -25,25 +25,30 @@ you download their V1.71 file yourself and the script patches your copy.
 | Run screen | Moving screw | Adds a vertical torque bar (motor current against the selected torque gear's limit, with a peak mark) |
 | Start-up on battery | Includes a 100 ms pause that only matters for USB | Pause skipped unless charging |
 
-In `Click on/off` mode the tool also tries to tell "twisting a screw" from "being carried":
+In `Click on/off` mode the tool has to tell a twist on a screw from everything else that happens while
+it is armed. The rule was tuned on a recording of real use:
 
-- it will not start while the tool is moving on its other two axes;
+- a twist only counts once the tool has been held steady for about a tenth of a second, as it is when
+  the bit sits in a screw;
+- while the tool moves on its other two axes (carried, put down) nothing counts, and it has to be held
+  steady again afterwards;
+- after lying completely still for a second it is treated as put down, and stays asleep until it is
+  picked up. A tool rolling on a table turns only about its own axis, which looks exactly like a twist;
 - after it stops on the torque limit, it ignores the wrist turning back until the tool has been moved
   to the next screw;
 - it disarms itself after 60 s without the motor running.
 
-This uses the gyro only. The tool has no way to sense a screw before the motor turns.
+This uses the gyro only. The tool has no way to sense a screw before the motor turns, so a slow, clean
+roll of the tool in your hand while it is armed still starts it.
 
 The new pages come after the version page in the settings menu (long-press SET to open it,
 SET to go to the next page, run button to change the value).
 
-**Known problem:** with **Motion** set to `Smooth` the tool can start turning when it is put down on a
-table. Use `Stock` until this is fixed. The recorder below exists to fix it with real data.
-
 ### Recording your wrist movement
 
 A fourth new page, **Record motion**, stores what the gyro, the run button and the motor do, so the
-motion handling can be tuned on real use instead of guesses.
+motion handling can be tuned on real use instead of guesses. `tools/replay.py` replays a recording
+through a model of the Click on/off rule and lists where the motor would have started.
 
 1. Open the menu, go to **Record motion** and click the run button. It shows `Recording`.
 2. Leave the menu and use the tool for up to about 85 seconds. While it records, the run button is always
@@ -75,7 +80,7 @@ You need Python 3 and a USB data cable. No compiler is needed; the added code is
 
    This writes `ES15SFW.HEX`. The script refuses any input that is not exactly the V1.71 file.
    The result should have this SHA-256:
-   `0ba6ad446f8ee7424beb28838f78b7ad8eca0f15aa167cdf24b252e19bb70c59`
+   `8e03a76d776a500d02f54613c845fec49c7b02ff0a8733c74a2adda4036959dc`
 
    A ready-made file of the first build is attached to the
    [v0.1.0 release](https://github.com/casimir-engineering/es15s-firmware-patch/releases/tag/v0.1.0);
@@ -146,6 +151,7 @@ pip install unicorn intelhex
 python3 patch.py            # also writes the raw images the tests load
 python3 test/t_all.py       # 42 scenarios: hold and click modes, slow twists, carrying, sleep timer, menu, update mode
 python3 test/t_rec.py       # records a scripted movement, mounts the tool's disk image, decodes MOTION.BIN (macOS)
+python3 test/t_replay.py MOTION.BIN   # feeds a recording to the emulated tool and compares with tools/replay.py
 python3 test/t_run.py       # draws the idle and run screens, with the torque bar, as text
 ```
 
